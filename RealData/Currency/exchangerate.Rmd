@@ -1,0 +1,436 @@
+---
+title: "Currency Data"
+output: html_document
+date: "2025-08-29"
+---
+
+# Data Preprocessing
+
+```{r}
+library(fdapace)
+library(quantreg)
+library(esreg)
+library(conquer)
+library(rnhanesdata)
+library(devtools)  
+library(magrittr)    
+library(dplyr)      
+library(forcats)    
+library(ggplot2)
+library(reshape2)   
+library(haven)   
+library(foreign)   
+library(zoo)
+library(lubridate)
+library(purrr)
+library(tidyr)
+data <- read.csv(Sys.getenv("EURUSD_CSV", "EURUSD_2005_2020_combined.csv"),
+                 stringsAsFactors = FALSE)
+data$time <- as.POSIXct(data$time, format = "%Y-%m-%dT%H:%M:%SZ", tz = "UTC")
+
+# Use a regular minute grid and assign zero weight to missing volume in the half-hour averages.
+full_time_seq <- data.frame(
+  time = seq(from = min(data$time), to = max(data$time), by = "1 min")
+)
+data_complete <- full_time_seq %>%
+  left_join(data, by = "time") %>%
+  mutate(
+    close = na.approx(close, na.rm = FALSE),
+    high = na.approx(high, na.rm = FALSE),
+    low = na.approx(low, na.rm = FALSE),
+    open = na.approx(open, na.rm = FALSE),
+    volume = ifelse(is.na(volume), 0, volume)  
+  )
+
+data_complete$avg_price <- (data_complete$high + data_complete$low) / 2
+
+data_30min <- data_complete %>%
+  mutate(
+    time_group = floor_date(time, "30 minutes")  
+  ) %>%
+  group_by(time_group) %>%
+  summarise(
+    weighted_avg = weighted.mean(avg_price, volume, na.rm = TRUE),
+    n_minutes = n()  
+  ) %>%
+  filter(n_minutes > 0) %>% 
+  mutate(
+    time_label = format(time_group, "%Y-%m-%d %H:%M") 
+  ) %>%
+  select(time_label, weighted_avg, n_minutes)
+
+data_30min_d <- data_30min %>%
+  mutate(
+    dt   = as.POSIXct(time_label, origin = "1970-01-01", tz = "UTC"),
+    date = as.Date(.data$dt),
+    tod  = format(.data$dt, format = "%H:%M"), 
+    time_norm = (as.numeric(format(dt, "%H")) * 60 + as.numeric(format(dt, "%M")) )/1440
+  )
+
+# Retain dates with at least three observed half-hour prices.
+daily_data <- data_30min_d %>%
+  filter(date >= "2010-01-01" & date <= "2018-12-31")%>%  
+  filter(!is.na(.data$dt)) %>%                         
+  group_by(date) %>%
+  summarise(
+    day_data = list(tibble(time_norm = time_norm, weighted_avg = weighted_avg)),
+    n = sum(!is.nan(weighted_avg)),
+    .groups = "drop"
+  ) %>%
+  filter(n > 2) %>%
+  arrange(date)
+daily_list <- daily_data$day_data
+
+# Use the first observed half-hour price as each day's log-return baseline.
+data_full <- list()
+for (i in 1:length(daily_list)) {
+  x <- daily_list[[i]][["weighted_avg"]]
+  first_non_na <- x[which(!is.na(x))[1]]
+  data_full[[i]] <- list(Lt=c(daily_list[[i]]['time_norm']),Ly=(log(x)-log(first_non_na))*100)
+}
+
+```
+
+
+```{r}
+Ly <- lapply(data_full, function(x) c(x$Ly) )
+Lt <- lapply(data_full, function(x) c(x$Lt) )
+
+maxshow <- 50
+index <- sample(1:length(Lt)) 
+
+rows <- seq_len(min(maxshow, length(Lt), length(Ly)))
+
+dfA <- map_dfr(rows, function(i) {
+  t <- as.numeric(Lt[[index[i]]][[1]]*24+0.25)   
+  y <- as.numeric(Ly[[index[i]]])
+  n <- min(length(t), length(y))  
+  tibble(Row = i, Col = t[seq_len(n)], Value = y[seq_len(n)])
+})
+
+p_left <- ggplot(dfA, aes(x = Col, y = Value, group = Row, color = factor(Row))) +
+  geom_line(linewidth = 0.8, alpha = 0.9) +
+  theme_grey() +
+  theme(legend.position = "none") +
+  labs(
+    x = "Hour of day",
+    y = "Cumulative intraday return"
+  )+
+  scale_x_continuous(
+    breaks = seq(0, 24, by = 6),   
+    limits = c(0, 24)             
+  )
+
+p_left
+
+ggsave("fig/fig_03a_ER_Xdata.pdf", p_left, width = 5, height = 3.99, device = cairo_pdf)
+```
+
+```{r}
+# Compute the minimum and maximum returns on the next retained date.
+resp1 <- c()
+resp2 <- c()
+for (i in 1:(length(data_full)-1)) {
+  resp1[i] <- min(data_full[[i+1]]$Ly, na.rm = TRUE)
+  resp2[i] <- max(data_full[[i+1]]$Ly, na.rm = TRUE)
+}
+
+workLy <- lapply(data_full, function(x) c(x$Ly) )
+workLt <- lapply(data_full, function(x) c(x$Lt[[1]]))
+
+# Drop the last predictor curve because the sample contains no later retained date for its response.
+workLy <- workLy[-length(workLy)]
+workLt <- workLt[-length(workLt)]
+```
+
+
+```{r}
+
+FPCA_estimated <- FPCA(Ly = workLy, 
+                   Lt = workLt,
+                   optns = list(               
+                     FVEthreshold = 0.99,         
+                     userMu = NULL,            
+                     methodSelectK = "FVE",    
+                     usergrid = FALSE            
+                   ))
+
+phi_hat <- FPCA_estimated$phi 
+
+A <- FPCA_estimated$phi[, 1:3]
+
+dfA <- melt(A)
+colnames(dfA) <- c("X", "Series", "Value")
+
+p_A <- ggplot(dfA, aes(x = X/2, y = Value, color = factor(Series))) +
+  geom_line(linewidth = 1) +
+  theme_grey() +
+  labs(
+    x = "",
+    y = "",
+    color = NULL
+  ) +
+  theme(
+    legend.position = "inside",
+    legend.position.inside = c(0.88, 0.99),
+    legend.justification = c("right", "top"),
+    legend.title = element_blank()
+  ) +
+  scale_color_discrete(labels = paste("PC", 1:ncol(A))) + 
+  scale_x_continuous(breaks = seq(0, 24, by = 6)) +
+  labs(x = "Hour of day", y = NULL)
+
+p_A
+ggsave("fig/fig_03b_ER_FPCA.pdf", p_A, width = 5, height = 3.99, device = cairo_pdf)
+```
+
+
+
+# Estimation
+
+```{r}
+# tau is the tail probability. right selects the upper tail when TRUE.
+# fulldata uses all pairs for both FPCA and fitting when TRUE.
+run <- function(tau, right = T, fulldata = F){
+  if(right == T){
+      y_used <- -y_used 
+  }
+    
+  n_total <- length(workLy)
+  n_esti <- ceiling(n_total/2) 
+  n_fpca <- n_total - n_esti  
+    
+  # Reuse the same split across tail probabilities, with separate samples for FPCA
+  # and regression by default.
+  set.seed(12345)
+  index <- sample(1:n_total)
+  train_esti_index <- index[1:n_esti]
+  train_pca_index <- setdiff(index, train_esti_index)
+  if(fulldata){
+      train_esti_index <- index
+      train_pca_index <- index
+  }
+  
+  Ly_fpca <- workLy[train_pca_index]
+  Lt_fpca <- workLt[train_pca_index]
+
+  
+  FPCA_estimated <- FPCA(Ly = Ly_fpca, 
+                     Lt = Lt_fpca,
+                     optns = list(             
+                       FVEthreshold = 0.99,         
+                       userMu = NULL,            
+                       methodSelectK = "FVE",    
+                       usergrid = FALSE              
+                     ))
+  
+  phi_hat <- FPCA_estimated$phi 
+  
+  Ly_esti <- workLy[train_esti_index]
+  Lt_esti <- workLt[train_esti_index]
+  Y_esti <- y_used[train_esti_index]
+  
+  max_candidates <- ncol(FPCA_estimated$phi)
+  scores_esti <- matrix(nrow = length(train_esti_index), ncol = max_candidates)
+  
+  for (i in 1:length(train_esti_index)) {
+    for (j in 1:max_candidates) {
+      scores_esti[i,j] <- mean( (Ly_esti[[i]] - FPCA_estimated$mu) * FPCA_estimated$phi[,j],na.rm = T)
+    }
+  }
+  
+  max_candidates <- dim(phi_hat)[2]
+  m_candidates <- 1:max_candidates
+  
+  # Select the quantile regression dimension by five-fold cross-validation with check loss.
+  kfold <- 5
+  folds <- sample(rep(1:kfold, length.out = n_esti))
+  
+  cv_qr <- matrix(0, nrow = kfold, ncol = length(m_candidates))
+  
+  for (k in 1:kfold) {
+    train_idx <- which(folds != k)
+    valid_idx <- which(folds == k)
+    
+    for (m in 1:length(m_candidates)) {
+      m_val <- m_candidates[m]
+      
+      scores_train <- cbind(1, scores_esti[train_idx, 1:m_val])
+      scores_valid <- cbind(1, scores_esti[valid_idx, 1:m_val])
+      
+      qr_model <- tryCatch({
+        rq(Y_esti[train_idx] ~ scores_train-1, tau=tau) 
+      }, error = function(e) NULL)
+      
+      if(is.null(qr_model)) {
+        cv_qr[k,m] <- NA
+        next
+      }
+      
+      pred <- scores_valid %*% coef(qr_model)
+      cv_qr[k,m] <- mean(ifelse(Y_esti[valid_idx] <= pred, (tau-1)*(Y_esti[valid_idx]-pred),
+                                tau*(Y_esti[valid_idx]-pred)))  
+    }
+  }
+  optimal_m_qr <- m_candidates[which.min(colMeans(cv_qr, na.rm=TRUE))]
+  scores_full_qr <- cbind(1, scores_esti[, 1:optimal_m_qr])
+  qr_final <- rq(Y_esti ~ scores_full_qr-1, tau=tau)   
+  
+  a_hat <- qr_final$coefficients[1]
+  A_slope_hat <- matrix(qr_final$coefficients[-1],nrow = 1) %*% t(phi_hat[,1:optimal_m_qr])
+  
+  
+  # Use the quantile fitted on the full regression sample to construct a common
+  # pseudo-response for all ES folds.
+  Q_hat <- scores_full_qr %*% coef(qr_final) 
+  Z_hat_tau <- ((Y_esti - Q_hat)*(Y_esti <= Q_hat) + tau*Q_hat)/tau  
+  
+  folds <- sample(rep(1:kfold, length.out = n_esti))
+  cv_es <- matrix(0, nrow=kfold, ncol=length(m_candidates))
+  
+  for (k in 1:kfold) {
+    train_idx <- which(folds != k)
+    valid_idx <- which(folds == k)
+    
+    for (m in 1:length(m_candidates)) {
+      m_val <- m_candidates[m]
+      
+      scores_train_es <- cbind(1, scores_esti[train_idx, 1:m_val])
+      scores_valid_es <- cbind(1, scores_esti[valid_idx, 1:m_val])
+      
+      es_model <- tryCatch({
+        lm(Z_hat_tau[train_idx] ~ scores_train_es-1)   
+      }, error = function(e) NULL)
+      
+      if(is.null(es_model)) {
+        cv_es[k,m] <- NA
+        next
+      }
+      
+      pred_es <- scores_valid_es %*% coef(es_model)
+      cv_es[k,m] <- mean((Z_hat_tau[valid_idx] - pred_es)^2)
+    }
+  }
+  
+  optimal_m_es <- m_candidates[which.min(colMeans(cv_es, na.rm=TRUE))]
+  scores_full_es <- cbind(1, scores_esti[, 1:optimal_m_es])
+  es_final <- lm(Z_hat_tau ~ scores_full_es-1) 
+  
+  b_hat <- es_final$coefficients[1]
+  B_slope_hat <- matrix(es_final$coefficients[-1],nrow = 1) %*% t(phi_hat[,1:optimal_m_es])
+
+
+  # Load the slope-test helpers.
+  source(file.path("..", "..", "package_code", "sci.R"))
+  source(file.path("..", "..", "package_code", "hdanova.R"))
+  W_hat <- Z_hat_tau - mean(Z_hat_tau)
+  Wxi_hat <- scores_esti*c(W_hat)
+
+  # Return the two directional slope-test p-values. Wxi contains the score products.
+  # B is the number of bootstrap draws. tau and tau.method set the tuning grid and rule.
+  # verbose controls messages, ncore sets CPU workers, and seed sets the random seed.
+  # cuda enables the GPU branch and tpb sets threads per block. This analysis uses the CPU.
+  # alpha, choose.k, k, Ls.thresh, k.thresh, y.type, seq.only, and return.beta
+  # are inherited interface arguments that this wrapper does not use.
+ Lin2020 = function(Wxi, alpha=0.05, choose.k='dim', k=NULL, Ls.thresh=0.85, k.thresh=10, B=1000, tau=NULL, y.type='scalar', 
+                     tau.method="MGB", verbose=FALSE, cuda=FALSE, seq.only=FALSE, return.beta=FALSE, tpb=64, ncore=1, seed=1)
+  {
+    W <- Wxi
+    if( cuda ){
+      results = hdtest(X=W, alpha=0.05, B=B, tau=tau, tau.method=tau.method, verbose=verbose, cuda=cuda, tpb=tpb)
+    }else{
+      results.L = hdtest(X=W, alpha=0.025, side="<=", B=B, tau=tau, tau.method=tau.method, verbose=verbose, cuda=cuda, ncore=ncore, seed=seed)
+      results.R = hdtest(X=W, alpha=0.025, side=">=", B=B, tau=tau, tau.method=tau.method, verbose=verbose, cuda=cuda, ncore=ncore, seed=seed)
+    }
+    return(c(results.L$pvalue, results.R$pvalue))
+  }
+  
+  kappa_candidate <- seq(0, 0.99, length.out=10)
+  
+  linh <- Lin2020(Wxi=Wxi_hat, B=1000, tau=kappa_candidate, seed = 12345L)
+  
+  cat("left:",formatC(linh[1], format = "f", digits = 3)," right:",formatC(linh[2], format = "f", digits = 3)," \n")
+  list(PC = FPCA_estimated$phi, B_slope_hat = if (right) -B_slope_hat else B_slope_hat,
+       p_value = min(1, 2 * min(linh)))
+}
+```
+
+
+
+# Hypothesis Testing
+
+```{r}
+y_used <- resp1 
+a1 <- run(tau=0.2, right = F)
+a2 <- run(tau=0.1, right = F)
+a3 <- run(tau=0.05, right = F)
+```
+
+
+
+```{r}
+a1$p_value; a2$p_value; a3$p_value
+```
+
+
+
+```{r}
+y_used <- resp2 
+a1 <- run(tau=0.2, right = T)
+a2 <- run(tau=0.1, right = T)
+a3 <- run(tau=0.05, right = T)
+```
+
+```{r}
+a1$p_value; a2$p_value; a3$p_value
+```
+
+
+# Linearity Diagnostics
+
+```{r}
+source(file.path("..", "..", "package_code", "joint_linearity.R"))
+
+fx_basis_rows <- seq_len(1707L)
+fx_test_rows <- seq.int(length(fx_basis_rows) + 5L + 1L, length(workLy))
+fx_grid <- (0:47) / 48
+stopifnot(length(workLy) == 2846L, length(fx_test_rows) == 1134L,
+          all(diff(daily_data$date) > 0),
+          daily_data$date[max(fx_basis_rows) + 1L] < daily_data$date[min(fx_test_rows)],
+          all(lengths(workLy) == length(fx_grid)),
+          all(vapply(workLt, function(t) isTRUE(all.equal(t, fx_grid)), logical(1))))
+
+fx_fpca <- fdapace::FPCA(
+  Ly = workLy[fx_basis_rows], Lt = rep(list(fx_grid), length(fx_basis_rows)),
+  optns = list(FVEthreshold = 1 - 1e-10, userMu = NULL,
+               methodSelectK = "FVE", usergrid = FALSE)
+)
+stopifnot(isTRUE(all.equal(fx_fpca$workGrid, fx_grid, tolerance = 1e-10)))
+fx_phi <- fx_fpca$phi[, seq_len(4L), drop = FALSE]
+# Fix each eigenfunction's sign by making its largest-magnitude grid value positive.
+fx_anchors <- cbind(apply(abs(fx_phi), 2L, which.max), seq_len(ncol(fx_phi)))
+fx_phi <- sweep(fx_phi, 2L, sign(fx_phi[fx_anchors]), "*")
+
+# Project on the observed half-hour slots of each trajectory.
+fx_centered <- sweep(do.call(rbind, workLy), 2L, fx_fpca$mu, "-")
+fx_observed <- rowSums(is.finite(fx_centered))
+fx_centered[!is.finite(fx_centered)] <- 0
+fx_scores <- (fx_centered %*% fx_phi) / fx_observed
+fx_scores <- scale(fx_scores, center = colMeans(fx_scores[fx_basis_rows, , drop = FALSE]),
+                   scale = apply(fx_scores[fx_basis_rows, , drop = FALSE], 2L, sd))
+colnames(fx_scores) <- paste0("pc", seq_len(ncol(fx_scores)))
+
+fx_partition <- rep("gap", nrow(fx_scores))
+fx_partition[fx_basis_rows] <- "basis"
+fx_partition[fx_test_rows] <- "diagnostic"
+fx_design <- data.frame(partition = fx_partition, fx_scores,
+                        predictor_date = head(daily_data$date, -1L),
+                        response_date = tail(daily_data$date, -1L))
+
+linearity_upper <- joint_linearity(cbind(y = -resp2, fx_design), "fx_upper")
+linearity_lower <- joint_linearity(cbind(y = resp1, fx_design), "fx_lower")
+knitr::kable(linearity_upper$table_3dp, align = "r", caption = "EUR/USD upper tail")
+knitr::kable(linearity_lower$table_3dp, align = "r", caption = "EUR/USD lower tail")
+```
+
+

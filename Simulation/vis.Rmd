@@ -1,0 +1,116 @@
+---
+title: "Simulation results"
+output: html_document
+params:
+  slope_test_dir: "res"
+---
+
+```{r setup, include=FALSE}
+# Build the prediction tables and boxplots from the saved replication results.
+source("report_predictions.R")
+predictions <- report_predictions("res/prediction_results.csv", "res/tables", "fig")
+```
+
+# Estimation
+
+## Table 1. Mean squared ES prediction error, $\lambda=0.5$
+
+```{r}
+# The prediction errors in Tables 1 and S.1 include the fitted and true ES intercepts.
+knitr::kable(predictions$heterogeneous$means)
+```
+
+## Table S.1. Mean squared ES prediction error, $\lambda=0$
+
+```{r}
+knitr::kable(predictions$homoscedastic$means)
+```
+
+## Table S.2. Predictions adjusted (%), $\lambda=0.5$
+
+Each entry uses 200 replications with 200 test predictions each.
+
+```{r}
+# Count a prediction as adjusted when the noncrossing cap changes its linear ES value.
+knitr::kable(predictions$heterogeneous$percentages)
+```
+
+## Table S.3. Predictions adjusted (%), $\lambda=0$
+
+Each entry uses 200 replications with 200 test predictions each.
+
+```{r}
+knitr::kable(predictions$homoscedastic$percentages)
+```
+
+## Figure 1. Squared ES prediction errors, $\lambda=0.5$
+
+```{r, fig.width=12, fig.height=3.99}
+# Both sets of boxplots show replicate-level errors at the middle training size, n = [200/tau].
+predictions$heterogeneous$figure
+```
+
+## Figure S.1. Squared ES prediction errors, $\lambda=0$
+
+```{r, fig.width=12, fig.height=3.99}
+predictions$homoscedastic$figure
+```
+
+# Hypothesis Testing
+
+## Figure 2. Slope-test rejection proportions
+
+Figure 2 uses the results in `params$slope_test_dir`, relative to `Simulation`. The default is `res`. Set the parameter to `slope_test_results` to use results from a new run of `test.R`.
+
+```{r}
+library(ggplot2)
+library(reshape2)
+
+alpha <- 3
+beta_q <- 3
+
+lambset <- 0:16 / 20
+taus <- c(0.2, 0.1, 0.05)
+methods <- c("Oracle", "Proposed", "Scan", "FT")
+
+all_results <- list()
+
+for (tau in taus) {
+  mat <- matrix(0, nrow = length(lambset), ncol = 4)
+  for (j in 1:length(lambset)) {
+    lamb <- lambset[j]
+    neff <- 200
+    r <- 1
+    # Load the current setting into res, replacing the previous setting's results.
+    # Each replication has four rejection indicators in method order.
+    load(file = file.path(params$slope_test_dir, paste0("test_res", neff, "tau", tau,
+                                                       "alpha", alpha, "beta_q", beta_q, "lamb", lamb)))
+    mat[j, ] <- colMeans(matrix(unlist(res), ncol = 4, byrow = TRUE))
+  }
+  
+  df <- as.data.frame(mat)
+  colnames(df) <- methods
+  df$lambda <- lambset
+  df$tau <- tau
+  all_results[[as.character(tau)]] <- df
+}
+
+df_all <- do.call(rbind, all_results)
+df_all$tau <- factor(df_all$tau, levels = taus, labels = paste0("tau == ", taus))
+df_long <- melt(df_all, id.vars = c("lambda", "tau"), variable.name = "Method", value.name = "Value")
+
+
+ggplot(df_long, aes(x = lambda, y = Value, color = Method)) +
+  geom_line(size = 1.5) +
+  geom_point(size = 2.8) + 
+  facet_grid(. ~ tau, labeller = label_parsed) +
+  theme_grey() +
+  theme(
+    legend.position = c(0.95, 0.24),  
+    axis.title.x = element_blank(),
+    axis.title.y = element_blank()
+  ) + 
+  scale_x_continuous(name = expression(lambda), breaks = pretty(lambset, n = 3))
+
+ggsave("fig/fig_02_slope_test_rejection.pdf", width = 12, height = 3.9, device = cairo_pdf)
+```

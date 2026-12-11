@@ -1,0 +1,538 @@
+---
+title: "NHANES BMI"
+output: html_document
+date: "2026-06-09"
+---
+
+# Data Preprocessing
+
+```{r}
+# devtools::install_github("andrew-leroux/rnhanesdata")
+library(rnhanesdata)  # NHANES accelerometer data pipeline
+library(devtools)     
+library(magrittr)     
+library(dplyr)        
+library(forcats)      
+library(reshape2)    
+library(haven)        
+library(foreign)      
+
+
+bp_path <- system.file("extdat", "covar", "BPX_D.XPT",
+                       package = "rnhanesdata", mustWork = TRUE)
+bp <- haven::read_xpt(bp_path) %>% select(SEQN, BPXSY1, BPXSY2, BPXSY3, BPXSY4)
+# name is the filename of a laboratory XPT file in data/.
+read_lab <- function(name) {
+  path <- file.path("data", name)
+  haven::read_xpt(readBin(path, "raw", n = file.size(path)))
+}
+chol <- read_lab("TCHOL_D.XPT") %>% select(SEQN, LBXTC)
+hdl <- read_lab("HDL_D.XPT") %>% select(SEQN, LBDHDD)
+CVMarkers <- full_join(full_join(bp, chol, by = "SEQN"), hdl, by = "SEQN")
+rm(bp, chol, hdl)
+
+
+data("PAXINTEN_D") 
+data("Flags_D")
+data("Covariate_D")
+
+# Set recorded nonwear counts to zero before constructing the activity profiles.
+PAXINTEN_D[,paste0("MIN",1:1440)] <-PAXINTEN_D[,paste0("MIN",1:1440)]*Flags_D[,paste0("MIN",1:1440)]
+AllAct <- left_join(PAXINTEN_D, Covariate_D, by=c("SEQN", "SDDSRVYR"))
+AllFlags <- left_join(Flags_D, Covariate_D, by=c("SEQN", "SDDSRVYR"))
+AllAct <- left_join(AllAct, CVMarkers, by = "SEQN")
+AllFlags <- left_join(AllFlags, CVMarkers, by = "SEQN")
+rm(CVMarkers)
+AllAct$Age <- AllFlags$Age <- AllAct$RIDAGEEX/12
+levels(AllAct$CHD)    <- levels(AllFlags$CHD)    <- list("No" = c("No","Refused","Don't know"), "Yes" = c("Yes"))
+levels(AllAct$CHF)    <- levels(AllFlags$CHF)    <- list("No" = c("No","Refused","Don't know"), "Yes" = c("Yes"))
+levels(AllAct$Stroke) <- levels(AllFlags$Stroke) <- list("No" = c("No","Refused","Don't know"), "Yes" = c("Yes"))
+levels(AllAct$Cancer) <- levels(AllFlags$Cancer) <- list("No" = c("No","Refused","Don't know"), "Yes" = c("Yes"))
+levels(AllAct$Diabetes) <- levels(AllFlags$Diabetes) <- list("No" = c("No","Borderline", "Refused","Don't know"), "Yes" = c("Yes"))
+levels(AllAct$DrinkStatus) <- levels(AllFlags$DrinkStatus) <- c(levels(AllAct$DrinkStatus), "Missing alcohol")
+AllAct$DrinkStatus[is.na(AllAct$DrinkStatus)] <- AllFlags$DrinkStatus[is.na(AllAct$DrinkStatus)] <- "Missing alcohol"
+
+AllAct$SYS <- AllFlags$SYS <-  round(apply(AllAct[,c("BPXSY1","BPXSY2","BPXSY3", "BPXSY4")],
+                                           1,mean, na.rm= TRUE))
+act_cols <- which(colnames(AllAct) %in% paste0("MIN",1:1440))
+oth_cols <- which(!colnames(AllAct) %in% paste0("MIN",1:1440))
+AllAct   <- AllAct[,c(oth_cols,act_cols)]
+AllFlags <- AllFlags[,c(oth_cols,act_cols)]
+rm(list=c("act_cols","oth_cols"))
+rm(PAXINTEN_D, Covariate_D)
+
+table_dat <- AllAct[!duplicated(AllAct$SEQN), 
+                    -which(colnames(AllAct) %in% 
+                             c(paste0("MIN",1:1440),"SBout","ABout","SATP","ASTP"))]
+table_dat <- subset(table_dat, !( is.na(Age))) 
+keep_inx       <- exclude_accel(AllAct, AllFlags)
+Act_Analysis   <- AllAct[keep_inx,]
+Flags_Analysis <- AllFlags[keep_inx,]
+nms_rm         <- unique(c(Act_Analysis$SEQN[-which(Act_Analysis$SEQN %in% names(table(Act_Analysis$SEQN))[table(Act_Analysis$SEQN)>=3])],
+                           setdiff(AllAct$SEQN, Act_Analysis$SEQN))
+)
+rm(list=c("keep_inx"))
+
+
+# Require an observed BMI category, eligible days, blood pressure, and lipids.
+criteria_vec <- c(
+  "(is.na(table_dat$BMI_cat))",
+  "(table_dat$SEQN %in% nms_rm)",
+  "(is.na(table_dat$SYS) | is.na(table_dat$LBXTC) | is.na(table_dat$LBDHDD))"
+)
+
+eval(parse(text=paste0("table_dat$Exclude <- as.integer(", paste0(criteria_vec,collapse="|"), ")")))
+
+data_analysis  <- subset(table_dat, Exclude == 0)
+extra_var = c("PAXCAL","PAXSTAT", "WEEKDAY", "SDDSRVYR", "WTMEC2YR", 
+              "SDMVPSU", "SDMVSTRA", "WTINT2YR", "RIDAGEMN", "RIDAGEEX", "RIDAGEYR",
+              "Exclude", "BPXSY1", "BPXSY2", "BPXSY3", "BPXSY4")
+data_analysis = data_analysis %>% select(-all_of(extra_var))
+
+k <- 1440  
+minnames <- paste0("MIN", 1:k)
+complete_days <- complete.cases(Act_Analysis[, minnames])
+Act_Analysis <- Act_Analysis[complete_days, ]
+Flags_Analysis <- Flags_Analysis[complete_days, ]
+
+Act_Analysis   <- subset(Act_Analysis, SEQN %in% data_analysis$SEQN)
+Flags_Analysis <- subset(Flags_Analysis, SEQN %in% data_analysis$SEQN)
+
+Act_Analysis   <- Act_Analysis  [sort.int(Act_Analysis$SEQN,   index.return=TRUE)$ix, ]
+Flags_Analysis <- Flags_Analysis[sort.int(Flags_Analysis$SEQN, index.return=TRUE)$ix, ]
+
+data_analysis <- subset(data_analysis, SEQN %in% Act_Analysis$SEQN)
+rm(list=c("AllAct","AllFlags","nms_rm"))
+
+
+# Compute the fraction of complete-day minutes at or above each intensity.
+maxt <- 3000 
+X_matrix <- matrix(0,nrow = nrow(data_analysis), ncol = maxt)
+colnames(X_matrix) <- paste0("geq", 1:maxt)
+rownames(X_matrix) <- paste0("SEQN", data_analysis$SEQN)
+minute_counts <- as.matrix(Act_Analysis[, minnames])
+rows_by_id <- split(seq_len(nrow(Act_Analysis)), Act_Analysis$SEQN)
+for (i in seq_len(nrow(data_analysis))) {
+  values <- as.vector(minute_counts[rows_by_id[[as.character(data_analysis$SEQN[i])]], , drop = FALSE])
+  bins <- tabulate(findInterval(values, seq_len(maxt)) + 1L, nbins = maxt + 1L)
+  X_matrix[i, ] <- rev(cumsum(rev(bins[-1L]))) / length(values)
+}
+rm(minute_counts, rows_by_id)
+
+save(X_matrix, data_analysis, file = "PAdata.RData")
+```
+
+```{r}
+library(fdapace)
+library(quantreg)
+library(esreg)
+library(conquer)   
+library(ggplot2)
+library(reshape2)  
+
+# Restore the activity-profile matrix and participant records saved by the preprocessing chunk.
+load("PAdata.RData")
+
+data_used <- data_analysis[data_analysis$Age >= 18 & data_analysis$Age <= 60,]
+data_used <- data_used[data_used$BMI < 100,]
+
+# Include age in both regression stages.
+adjust_vars <- c("Age", "BMI")
+data_used <- data_used[complete.cases(data_used[, adjust_vars]), ]
+
+used_SEQN <- data_used$SEQN
+
+maxt <- 1000
+# Match participants by SEQN to align profiles with BMI and age.
+# Use 51 thresholds for fitting and all 1,000 for plotting.
+worktgridindex <- c(0:49*20 + 1, 1000)
+worktgrid <- c(0:49*20 + 1, 1000)/1000
+y_used <- data_used$BMI
+X_used <- X_matrix[match(used_SEQN, data_analysis$SEQN), worktgridindex]
+X_used_plot <- X_matrix[match(used_SEQN, data_analysis$SEQN), 1:1000]
+
+covar_used <- model.matrix(~ Age, data = data_used)
+
+```
+
+```{r}
+# The 50 analytic-cohort rows plotted in Figure 4(a).
+illustrated_rows <- c(
+  2227, 526, 195, 1842, 1142, 1253, 1268, 1038, 665, 1627,
+  1011, 1115, 953, 348, 1017, 2013, 1379, 2074, 1450, 1673,
+  1790, 211, 1614, 555, 1895, 373, 1167, 1799, 905, 1866,
+  1047, 309, 1248, 166, 217, 1314, 2120, 588, 1599, 141,
+  722, 153, 294, 277, 1487, 41, 2138, 316, 1183, 752
+)
+mat <- X_used_plot[illustrated_rows, ]
+rownames(mat) <- NULL
+colnames(mat) <- 1:ncol(mat)
+
+dfA <- melt(mat)
+colnames(dfA) <- c("Row", "Col", "Value")
+dfA$Col <- as.numeric(dfA$Col)
+
+p_left <- ggplot(dfA, aes(x = Col, y = Value, group = Row, color = factor(Row))) +
+  geom_line(linewidth = 0.8, alpha = 0.9) +
+  theme_grey() +
+  theme(
+    legend.position = "none",
+  ) + labs(x = "Intensity", y = "Activity profile")
+p_left
+ggsave("fig/fig_04a_PA_curves.pdf", p_left, width = 5, height = 3.99, device = cairo_pdf)
+```
+
+```{r}
+v <- y_used
+q95 <- unname(stats::quantile(v, probs = 0.95, type = 7))
+
+dfv <- data.frame(v = v)
+p_right <- ggplot(dfv, aes(x = v)) +
+  geom_histogram(aes(y = after_stat(density)),
+                 bins = 30,
+                 fill = "white", alpha = 1, color = "#002147") +
+  geom_histogram(aes(y = after_stat(density)),
+                 bins = 30,
+                 fill = 12, alpha = 0.56, color = "#002147") +
+  geom_density(linewidth = 1.2, color = 2, alpha = 0.6) +
+  geom_vline(xintercept = q95, color = "black", linetype = "dashed", linewidth = 1) +
+  labs(x = "BMI", y = "density") +
+  coord_cartesian(ylim = c(0, 0.08)) +
+  
+  annotate("rect", xmin = 58.4, xmax = 75, ymin = 0.07, ymax = 0.08,
+           fill = "white", alpha = 0.9, linewidth = 0) +
+  
+  annotate("rect", xmin = 58.9, xmax = 61, ymin = 0.071, ymax = 0.079,
+           fill = "gray90", alpha = 0.7, linewidth = 0) +
+  
+  annotate("segment", x = 59.1, xend = 60.8, y = 0.077, yend = 0.077,
+           color = "red", linewidth = 0.7) + 
+  
+  annotate("segment", x = 59.1, xend = 59.8, y = 0.073, yend = 0.073,
+           color = "black", linewidth = 0.7) + 
+  annotate("segment", x = 59.8, xend = 60.1, y = 0.073, yend = 0.073,
+           color = "white", linewidth = 0.7) + 
+  annotate("segment", x = 60.1, xend = 60.8, y = 0.073, yend = 0.073,
+           color = "black", linewidth = 0.7) + 
+  
+  annotate("text", x = 62, y = 0.077, 
+           label = "Density", hjust = 0, vjust = 0.5, size = 3.2, color = "black") +
+  annotate("text", x = 62, y = 0.073, 
+           label = "95%-quantile", hjust = 0, vjust = 0.5, size = 3.2, color = "black") +
+  
+  theme_grey() +
+  theme(legend.position = c(0.95, 0.95))
+
+p_right
+ggsave("fig/fig_04b_PA_ys.pdf", p_right, width = 5, height = 3.99, device = cairo_pdf)
+```
+
+
+```{r}
+# Prepare the activity profiles and grids for the joint-linearity diagnostic.
+workLy <- list()
+workLt <- list()
+for (i in 1:(dim(X_used)[1])) {
+  workLt[[i]] <- c(0:49*20 + 1,1000)/1000
+  workLy[[i]] <- X_used_plot[i,c(0:49*20 + 1,1000)]
+}
+```
+
+
+# Estimation
+
+```{r}
+# tau is the tail probability. right selects the upper tail when TRUE.
+# fulldata uses all participants for both FPCA and fitting when TRUE.
+# covar_matrix holds the row-aligned intercept and scalar covariates for both stages.
+run <- function(tau, right = TRUE, fulldata = FALSE, covar_matrix = covar_used){
+  y_model <- if (right) -y_used else y_used
+  workLy <- list()
+  workLt <- list()
+  for (i in 1:(dim(X_used)[1])) {
+    workLt[[i]] <- worktgrid
+    workLy[[i]] <- X_used[i,]
+  }
+    
+  n_total <- length(workLy)
+  n_esti <- ceiling(n_total/2) 
+  n_fpca <- n_total - n_esti  
+    
+  set.seed(12345)
+  index <- sample(1:n_total)
+  train_esti_index <- index[1:n_esti]
+  train_pca_index <- setdiff(index, train_esti_index)
+  if(fulldata){
+      train_esti_index <- index
+      train_pca_index <- index
+  }
+
+  Ly_fpca <- workLy[train_pca_index]
+  Lt_fpca <- workLt[train_pca_index]
+
+  
+  FPCA_estimated <- FPCA(Ly = Ly_fpca, 
+                     Lt = Lt_fpca,
+                     optns = list(             
+                       FVEthreshold = 0.99,         
+                       userMu = NULL,            
+                       methodSelectK = "FVE",    
+                       usergrid = FALSE             
+                     ))
+  
+  phi_hat <- FPCA_estimated$phi 
+  Ly_esti <- workLy[train_esti_index]
+  Lt_esti <- workLt[train_esti_index]
+  Y_esti <- y_model[train_esti_index]
+  covar_esti <- covar_matrix[train_esti_index, , drop = FALSE]
+  
+  max_candidates <- ncol(FPCA_estimated$phi)
+  scores_esti <- matrix(nrow = length(train_esti_index), ncol = max_candidates)
+  
+  for (i in 1:length(train_esti_index)) {
+    for (j in 1:max_candidates) {
+      scores_esti[i,j] <- mean( (Ly_esti[[i]] - FPCA_estimated$mu) * FPCA_estimated$phi[,j],na.rm = T)
+    }
+  }
+  
+  
+  # Fit the quantile regression and select the number of components.
+  
+  max_candidates <- dim(phi_hat)[2]
+  m_candidates <- 1:max_candidates
+  
+  kfold <- 5
+  folds <- sample(rep(1:kfold, length.out = n_esti))
+  
+  cv_qr <- matrix(0, nrow = kfold, ncol = length(m_candidates))
+  
+  for (k in 1:kfold) {
+    train_idx <- which(folds != k)
+    valid_idx <- which(folds == k)
+    
+    for (m in 1:length(m_candidates)) {
+      m_val <- m_candidates[m]
+      
+      design_train <- cbind(
+        covar_esti[train_idx, , drop = FALSE],
+        scores_esti[train_idx, 1:m_val, drop = FALSE]
+      )
+      design_valid <- cbind(
+        covar_esti[valid_idx, , drop = FALSE],
+        scores_esti[valid_idx, 1:m_val, drop = FALSE]
+      )
+      
+      qr_model <- tryCatch({
+        rq(Y_esti[train_idx] ~ design_train-1, tau=tau) 
+      }, error = function(e) NULL)
+      
+      if(is.null(qr_model)) {
+        cv_qr[k,m] <- NA
+        next
+      }
+      
+      pred <- as.vector(design_valid %*% coef(qr_model))
+      cv_qr[k,m] <- mean(ifelse(Y_esti[valid_idx] <= pred, (tau-1)*(Y_esti[valid_idx]-pred),
+                                tau*(Y_esti[valid_idx]-pred)))  
+    }
+  }
+  optimal_m_qr <- m_candidates[which.min(colMeans(cv_qr, na.rm=TRUE))]
+  design_full_qr <- cbind(covar_esti, scores_esti[, 1:optimal_m_qr, drop = FALSE])
+  qr_final <- rq(Y_esti ~ design_full_qr-1, tau=tau)  
+  
+  n_covar <- ncol(covar_esti)
+  qr_covar_coef <- qr_final$coefficients[1:n_covar]
+  qr_score_coef <- qr_final$coefficients[-(1:n_covar)]
+  a_hat <- qr_covar_coef[1]
+  A_slope_hat <- matrix(qr_score_coef,nrow = 1) %*% t(phi_hat[,1:optimal_m_qr, drop = FALSE])
+  
+  
+  Q_hat <- as.vector(design_full_qr %*% coef(qr_final))
+  Z_hat_tau <- ((Y_esti - Q_hat)*(Y_esti <= Q_hat) + tau*Q_hat)/tau  
+  
+  # Select the ES dimension separately using squared prediction error on the pseudo-response.
+  folds <- sample(rep(1:kfold, length.out = n_esti))
+  cv_es <- matrix(0, nrow=kfold, ncol=length(m_candidates))
+  
+  for (k in 1:kfold) {
+    train_idx <- which(folds != k)
+    valid_idx <- which(folds == k)
+    
+    for (m in 1:length(m_candidates)) {
+      m_val <- m_candidates[m]
+      
+      design_train_es <- cbind(
+        covar_esti[train_idx, , drop = FALSE],
+        scores_esti[train_idx, 1:m_val, drop = FALSE]
+      )
+      design_valid_es <- cbind(
+        covar_esti[valid_idx, , drop = FALSE],
+        scores_esti[valid_idx, 1:m_val, drop = FALSE]
+      )
+      
+      es_model <- tryCatch({
+        lm(Z_hat_tau[train_idx] ~ design_train_es-1)   
+      }, error = function(e) NULL)
+      
+      if(is.null(es_model)) {
+        cv_es[k,m] <- NA
+        next
+      }
+      
+      pred_es <- as.vector(design_valid_es %*% coef(es_model))
+      cv_es[k,m] <- mean((Z_hat_tau[valid_idx] - pred_es)^2)
+    }
+  }
+  
+  optimal_m_es <- m_candidates[which.min(colMeans(cv_es, na.rm=TRUE))]
+  design_full_es <- cbind(covar_esti, scores_esti[, 1:optimal_m_es, drop = FALSE])
+  es_final <- lm(Z_hat_tau ~ design_full_es-1) 
+  
+  es_covar_coef <- es_final$coefficients[1:n_covar]
+  es_score_coef <- es_final$coefficients[-(1:n_covar)]
+  b_hat <- es_covar_coef[1]
+  B_slope_hat <- matrix(es_score_coef,nrow = 1) %*% t(phi_hat[,1:optimal_m_es, drop = FALSE])
+
+  # Load the slope-test helpers.
+  source(file.path("..", "..", "package_code", "sci.R"))
+  source(file.path("..", "..", "package_code", "hdanova.R"))
+  # Residualize the ES pseudo-response and PC scores against the scalar covariates
+  # before testing the functional slope.
+  W_hat <- lm.fit(x = covar_esti, y = Z_hat_tau)$residuals
+  score_resid <- apply(scores_esti, 2, function(score) {
+    lm.fit(x = covar_esti, y = score)$residuals
+  })
+  if (is.null(dim(score_resid))) {
+    score_resid <- matrix(score_resid, ncol = 1)
+  }
+  Wxi_hat <- sweep(score_resid, 1, W_hat, `*`)
+
+  # Return the two directional slope-test p-values. Wxi contains the score products.
+  # B is the number of bootstrap draws. tau and tau.method set the tuning grid and rule.
+  # verbose controls messages, ncore sets CPU workers, and seed sets the random seed.
+  # cuda enables the GPU branch and tpb sets threads per block. This analysis uses the CPU.
+  # alpha, choose.k, k, Ls.thresh, k.thresh, y.type, seq.only, and return.beta
+  # are inherited interface arguments that this wrapper does not use.
+ Lin2020 = function(Wxi, alpha=0.05, choose.k='dim', k=NULL, Ls.thresh=0.85, k.thresh=10, B=1000, tau=NULL, y.type='scalar', 
+                     tau.method="MGB", verbose=FALSE, cuda=FALSE, seq.only=FALSE, return.beta=FALSE, tpb=64, ncore=1, seed=1)
+  {
+    W <- Wxi
+    if( cuda ){
+      results = hdtest(X=W, alpha=0.05, B=B, tau=tau, tau.method=tau.method, verbose=verbose, cuda=cuda, tpb=tpb)
+    }else{
+      results.L = hdtest(X=W, alpha=0.025, side="<=", B=B, tau=tau, tau.method=tau.method, verbose=verbose, cuda=cuda, ncore=ncore, seed=seed)
+      results.R = hdtest(X=W, alpha=0.025, side=">=", B=B, tau=tau, tau.method=tau.method, verbose=verbose, cuda=cuda, ncore=ncore, seed=seed)
+    }
+    return(c(results.L$pvalue, results.R$pvalue))
+  }
+  
+  kappa_candidate <- seq(0, 0.99, length.out=10)
+  
+  linh <- Lin2020(Wxi=Wxi_hat, B=1000, tau=kappa_candidate, seed = 12345)
+  
+  cat("left:",formatC(linh[1], format = "f", digits = 3)," right:",formatC(linh[2], format = "f", digits = 3)," \n")
+  list(
+    PC = FPCA_estimated$phi,
+    B_slope_hat = if (right) -B_slope_hat else B_slope_hat,
+    p_value = min(1, 2 * min(linh)),
+    qr_covariates = qr_covar_coef,
+    es_covariates = es_covar_coef,
+    sample_size = nrow(covar_matrix),
+    optimal_m_qr = optimal_m_qr,
+    optimal_m_es = optimal_m_es
+  ) 
+}
+```
+
+# Hypothesis Testing
+
+```{r}
+a1 <- run(tau=0.2)
+a2 <- run(tau=0.1)
+a3 <- run(tau=0.05)
+```
+
+```{r}
+cat("Adjusted covariates:", paste(colnames(covar_used)[-1], collapse = ", "), "\n")
+cat("Analysis sample size:", a1$sample_size, "\n")
+data.frame(tau = c(0.20, 0.10, 0.05),
+           slope_p_value = c(a1$p_value, a2$p_value, a3$p_value))
+
+# The scalar coefficients in this table are on the -BMI scale used for upper-tail fitting.
+adjusted_coef <- bind_rows(
+  data.frame(tau = 0.20, term = names(a1$qr_covariates), qr_coef = unname(a1$qr_covariates), es_coef = unname(a1$es_covariates)),
+  data.frame(tau = 0.10, term = names(a2$qr_covariates), qr_coef = unname(a2$qr_covariates), es_coef = unname(a2$es_covariates)),
+  data.frame(tau = 0.05, term = names(a3$qr_covariates), qr_coef = unname(a3$qr_covariates), es_coef = unname(a3$es_covariates))
+)
+
+adjusted_coef
+```
+
+```{r}
+library(latex2exp)
+A <- matrix(ncol = 3,nrow = 51)
+A[,1] <- a1$B_slope_hat
+A[,2] <- a2$B_slope_hat
+A[,3] <- a3$B_slope_hat
+A <- A/1000
+
+dfA <- melt(A)
+colnames(dfA) <- c("X", "Series", "Value")
+
+p_A <- ggplot(dfA, aes(x = ((X-1)*20 + 1), y = Value, color = factor(Series))) +
+  geom_line(linewidth = 1) +
+  theme_grey() +
+  labs(
+    x = "",
+    y = "",
+    color = NULL
+  ) +
+  theme(
+    legend.position = c(0.95, 0.95),   
+    legend.justification = c("right", "top"),
+    legend.title = element_blank()
+  ) +
+  scale_color_manual( 
+    values = c("#5DA5DA", "#F15854", "#60BD68"),  
+    labels = c(
+    expression(tau == 0.2),
+    expression(tau == 0.1),
+    expression(tau == 0.05)
+  ) )  + labs(x = "Intensity") 
+
+p_A
+if (!file.exists("fig/fig_05_PA_slopes.pdf")) {
+  ggsave("fig/fig_05_PA_slopes.pdf", p_A, width = 6, height = 3.9, device = cairo_pdf)
+}
+```
+
+
+# Linearity Diagnostics
+
+```{r}
+source(file.path("..", "..", "package_code", "joint_linearity.R"))
+
+stopifnot(identical(dim(X_used), c(2349L, 51L)), all(is.finite(X_used)),
+          !anyDuplicated(used_SEQN))
+bmi_fpca <- fdapace::FPCA(
+  Ly = workLy, Lt = workLt,
+  optns = list(FVEthreshold = 1 - 1e-10, userMu = NULL,
+               methodSelectK = "FVE", usergrid = FALSE)
+)
+stopifnot(length(bmi_fpca$mu) == ncol(X_used), which(bmi_fpca$cumFVE >= 0.99)[1L] == 3L)
+bmi_phi <- bmi_fpca$phi[, seq_len(3L), drop = FALSE] / ncol(X_used)
+bmi_anchors <- cbind(apply(abs(bmi_phi), 2L, which.max), seq_len(ncol(bmi_phi)))
+bmi_phi <- sweep(bmi_phi, 2L, sign(bmi_phi[bmi_anchors]), "*")
+
+bmi_scores <- sweep(X_used, 2L, bmi_fpca$mu, "-") %*% bmi_phi
+bmi_sd <- apply(bmi_scores, 2L, sd) * sqrt((nrow(X_used) - 1) / nrow(X_used))
+bmi_scores <- scale(bmi_scores, center = colMeans(bmi_scores), scale = bmi_sd)
+colnames(bmi_scores) <- paste0("pc", seq_len(ncol(bmi_scores)))
+bmi_age <- data_used$Age - mean(data_used$Age)
+bmi_age <- bmi_age / sqrt(mean(bmi_age^2))
+bmi_design <- data.frame(y = -y_used, partition = "diagnostic", bmi_scores, age = bmi_age)
+
+linearity_bmi <- joint_linearity(bmi_design, "bmi_upper")
+knitr::kable(linearity_bmi$table_3dp, align = "r", caption = "BMI upper tail")
+```
+
